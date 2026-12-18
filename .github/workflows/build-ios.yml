@@ -1,0 +1,253 @@
+name: Build Devastate iPad IPA
+
+# 用法见聊天说明：先把 APK 传到本仓库 Release（tag 填 apk），再手动运行本工作流。
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "APK 直链（留空 = 从本仓库 tag 为 apk 的 Release 下载）"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Download APK
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_URL: ${{ inputs.apk_url }}
+        run: |
+          if [ -n "$APK_URL" ]; then
+            curl -fL -o game.apk "$APK_URL"
+          else
+            gh release download apk --pattern '*.apk' --output game.apk --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+          ls -la game.apk
+
+      - name: Extract web assets from APK
+        shell: bash
+        run: |
+          mkdir apk www
+          unzip -q game.apk 'assets/public/*' -d apk
+          cp -R apk/assets/public/. www/
+          rm -f www/server.py www/cordova.js www/cordova_plugins.js
+          ls -la www
+
+      - name: Patch web UI (hide buttons, touch support)
+        shell: bash
+        run: |
+          cat > patch_web.py <<'PYEOF'
+          import re, sys, pathlib
+
+          www = pathlib.Path(sys.argv[1])
+
+          def read(p):
+              return p.read_text(encoding="utf-8")
+
+          def write(p, s):
+              p.write_text(s, encoding="utf-8", newline="")
+
+          def must_replace(s, old, new, label):
+              if old not in s:
+                  sys.exit("PATCH FAILED: " + label)
+              return s.replace(old, new, 1)
+
+          # 1) settings.js: hide header/footer and side buttons
+          p = www / "settings.js"
+          s = read(p)
+          for key in ("hideHeaderFooter", "hideSideButtons"):
+              s, n = re.subn(r"(%s\s*:\s*)(true|false)" % key, r"\g<1>true", s)
+              if n != 1:
+                  sys.exit("PATCH FAILED: settings " + key)
+          write(p, s)
+
+          # 2) index.html
+          p = www / "index.html"
+          s = read(p)
+
+          s = must_replace(s, "user-scalable=no", "user-scalable=no, viewport-fit=cover", "viewport")
+
+          css = """
+              /* ---- iOS port: clean screen ---- */
+              html, body { background: #000; }
+              * { -webkit-tap-highlight-color: transparent; }
+              #canvas { background-color: #000; }
+              #settings { opacity: .25; min-width: 6vmin; min-height: 6vmin; padding: 0; background-size: 4vmin; }
+              #settings:active { opacity: .8; }
+              #mini-panel { display: flex; flex-wrap: wrap; justify-content: center; }
+              #mini-panel .sub-button { min-height: 6vmin; min-width: 14vmin; }
+            </style>"""
+          s = must_replace(s, "  </style>", css, "css")
+
+          # keep the legacy panel elements in the DOM (system.js looks them up by id) but hide them
+          panel = """<div id="popup" hidden>
+                          <div id="mini-panel">
+                            <input class="sub-button" type="button" id="mp-esc" value="取消 / 菜单"/>
+                            <input class="sub-button" type="button" id="mp-enter" value="确定"/>
+                            <input class="sub-button" type="button" id="mp-shift" value="冲刺 Shift：关"/>
+                            <input class="sub-button" type="button" id="mp-hold" value="右键 HOLD：关"/>
+                            <input class="sub-button" type="button" id="mp-mouse" value="鼠标模式：关"/>
+                            <input class="sub-button" type="button" id="mp-close" value="关闭"/>
+                          </div>
+                          <div id="legacy-panel" hidden>"""
+          s = must_replace(s, '<div id="popup" hidden>', panel, "popup open")
+          s = must_replace(s, '<p id="bwoditorerror">无报错</p>',
+                           '<p id="bwoditorerror">无报错</p>\r\n                </div>', "popup close")
+
+          s = must_replace(s, '<script async type="text/javascript" src="woditor.js"></script>',
+                           '<script type="text/javascript" src="lib/ios_touch.js"></script>\r\n  <script async type="text/javascript" src="woditor.js"></script>',
+                           "script tag")
+          write(p, s)
+
+          # 3) touch helper
+          (www / "lib" / "ios_touch.js").write_text(r"""(function () {
+            'use strict';
+            var lastTouch = 0;
+
+            // touchstart + click guard (system.js calls preventDefault on touchend, which suppresses click)
+            function bind(el, fn) {
+              if (!el) return;
+              el.addEventListener('touchstart', function (e) {
+                e.preventDefault();
+                lastTouch = Date.now();
+                fn();
+              }, { passive: false });
+              el.addEventListener('click', function () {
+                if (Date.now() - lastTouch < 600) return;
+                fn();
+              });
+            }
+            function $(id) { return document.getElementById(id); }
+
+            var shiftOn = false, holdOn = false;
+
+            bind($('mp-esc'), function () { dispatchClick(27); });
+            bind($('mp-enter'), function () { dispatchClick(13); });
+            bind($('mp-shift'), function () {
+              shiftOn = !shiftOn;
+              dispatchKeyCode(shiftOn ? 'keydown' : 'keyup', 16, 'main');
+              $('mp-shift').value = '冲刺 Shift：' + (shiftOn ? '开' : '关');
+            });
+            bind($('mp-hold'), function () {
+              holdOn = !holdOn;
+              if (holdOn) { enableMouseRightButton(); } else { disableMouseRightButton(); }
+              $('mp-hold').value = '右键 HOLD：' + (holdOn ? '开' : '关');
+            });
+            bind($('mp-mouse'), function () {
+              toggleNoSystemTouch();
+              $('mp-mouse').value = '鼠标模式：' + (WoditorGameSettings.noSystemTouch ? '开' : '关');
+            });
+            bind($('mp-close'), function () { closeSetting(); });
+
+            // Two-finger tap = Esc (cancel / open menu)
+            var tp = null;
+            function dist(a, b) { var dx = a.clientX - b.clientX, dy = a.clientY - b.clientY; return Math.sqrt(dx * dx + dy * dy); }
+            window.addEventListener('touchstart', function (e) {
+              if (e.touches.length === 2) {
+                tp = { t: Date.now(), a: e.touches[0], b: e.touches[1], ax: e.touches[0].clientX, ay: e.touches[0].clientY,
+                       bx: e.touches[1].clientX, by: e.touches[1].clientY, ida: e.touches[0].identifier, idb: e.touches[1].identifier, moved: false };
+              } else if (e.touches.length > 2) {
+                tp = null;
+              }
+            }, { capture: true, passive: true });
+            window.addEventListener('touchmove', function (e) {
+              if (!tp) return;
+              for (var i = 0; i < e.touches.length; i++) {
+                var t = e.touches[i];
+                var ox = t.identifier === tp.ida ? tp.ax : (t.identifier === tp.idb ? tp.bx : null);
+                var oy = t.identifier === tp.ida ? tp.ay : (t.identifier === tp.idb ? tp.by : null);
+                if (ox !== null && Math.abs(t.clientX - ox) + Math.abs(t.clientY - oy) > 30) { tp.moved = true; }
+              }
+            }, { capture: true, passive: true });
+            window.addEventListener('touchend', function (e) {
+              if (tp && e.touches.length === 0) {
+                var ok = !tp.moved && (Date.now() - tp.t) < 350;
+                tp = null;
+                if (ok) { dispatchClick(27); }
+              }
+            }, { capture: true, passive: true });
+            window.addEventListener('touchcancel', function () { tp = null; }, { capture: true, passive: true });
+          })();
+          """, encoding="utf-8")
+
+          print("web patch OK")
+          PYEOF
+          python3 patch_web.py www
+
+      - name: Create Capacitor iOS project
+        shell: bash
+        run: |
+          npm init -y > /dev/null
+          npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/ios@7
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.devastate.ios",
+            "appName": "Devastate",
+            "webDir": "www",
+            "backgroundColor": "#000000",
+            "ios": {
+              "contentInset": "never",
+              "backgroundColor": "#000000",
+              "allowsLinkPreview": false
+            }
+          }
+          EOF
+          npx cap add ios
+          npx cap sync ios
+
+      - name: Configure Info.plist (landscape, hide status bar)
+        shell: bash
+        run: |
+          PB=/usr/libexec/PlistBuddy
+          P=ios/App/App/Info.plist
+          for k in UISupportedInterfaceOrientations "UISupportedInterfaceOrientations~ipad"; do
+            $PB -c "Delete :$k" "$P" || true
+            $PB -c "Add :$k array" "$P"
+            $PB -c "Add :$k:0 string UIInterfaceOrientationLandscapeLeft" "$P"
+            $PB -c "Add :$k:1 string UIInterfaceOrientationLandscapeRight" "$P"
+          done
+          $PB -c "Delete :UIStatusBarHidden" "$P" || true
+          $PB -c "Add :UIStatusBarHidden bool true" "$P"
+          $PB -c "Delete :UIViewControllerBasedStatusBarAppearance" "$P" || true
+          $PB -c "Add :UIViewControllerBasedStatusBarAppearance bool false" "$P"
+          $PB -c "Delete :UIRequiresFullScreen" "$P" || true
+          $PB -c "Add :UIRequiresFullScreen bool true" "$P"
+          $PB -c "Print" "$P"
+
+      - name: Build (unsigned)
+        shell: bash
+        run: |
+          xcodebuild \
+            -workspace ios/App/App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        shell: bash
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
+          echo "App: $APP"
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry Devastate-unsigned.ipa Payload
+          ls -la Devastate-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Devastate-unsigned-ipa
+          path: Devastate-unsigned.ipa
